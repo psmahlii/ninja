@@ -108,11 +108,6 @@ MAX_STEP_RETRIES = 2
 # max(per-task-timeout, 300s) from exec start — see multishot constants below.
 WALL_CLOCK_BUDGET_SECONDS = 248.0
 WALL_CLOCK_RESERVE_SECONDS = 20.0
-_MID_LOOP_HAIL_MARY_BUDGET_FRACTION = 0.50
-MAX_MID_LOOP_HAIL_MARY_TURNS = 1
-_SOFT_NUDGE_STEP_THRESHOLD = 6
-_SOFT_NUDGE_ELAPSED_SECONDS = 90.0
-MAX_SOFT_NUDGE_TURNS = 1
 
 # Refinement-turn budgets: each turn shows the model its draft and asks for one
 # specific kind of correction. They are mutually exclusive so the agent never
@@ -587,7 +582,7 @@ def get_patch(repo: Path) -> str:
         timeout=30,
     )
     if untracked.returncode != 0:
-        return _sanitize_patch(diff_output)
+        return diff_output
 
     for relative_path in [item for item in untracked.stdout.split("\0") if item]:
         if _should_skip_patch_path(relative_path):
@@ -629,6 +624,142 @@ _EDGECASE_GUARDRAIL = (
 )
 
 
+_EXPLICIT_DELETE_FILE_RE = re.compile(
+    r"\b(?:remove|delete|drop|eliminate|strip|unlink|erase)\s+(?:the\s+)?"
+    r"`?([\w./-]+\.[A-Za-z][\w]{0,5})`?",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELETE_FILE_TAIL_RE = re.compile(
+    r"`?([\w./-]+\.[A-Za-z][\w]{0,5})`?\s+"
+    r"(?:file|module|script)?\s*"
+    r"(?:is|should be|must be|are)\s+(?:removed|deleted|dropped|eliminated)",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELETE_MODULE_RE = re.compile(
+    r"\b(?:remove|delete|drop|eliminate|strip)\s+(?:the\s+)?"
+    r"`?([\w./-]+)`?\s+(?:module|file|script)",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELETE_MODULE_TAIL_RE = re.compile(
+    r"`?([\w./-]+)`?\s+module(?:\s+file)?\s+(?:is|should be|must be)\s+removed",
+    re.IGNORECASE,
+)
+
+
+def _resolve_module_to_repo_path(name: str, repo_files: List[str]) -> Optional[str]:
+    """Map a bare module name like 'args' to the actual repo path (args.rs, etc)."""
+    for ext in ("rs", "py", "ts", "tsx", "js", "go", "dart", "kt"):
+        candidate = f"{name}.{ext}".lower()
+        for fl in repo_files:
+            low = fl.lower()
+            if low == candidate or low.endswith("/" + candidate):
+                return fl
+    return None
+
+
+def _extract_explicit_delete_targets(issue_text: str, repo_files: List[str]) -> List[str]:
+    """Return repo-relative paths that the issue text says to delete entirely.
+
+    Combines two phrasing families:
+      1. Direct file references with extensions ("remove args.rs",
+         "args.rs should be deleted").
+      2. Module references without extensions ("delete the args module",
+         "the args module file is removed"), resolved against repo_files.
+
+    Returns a deduplicated list. Empty when the issue does not name a
+    specific path/module to delete.
+    """
+    if not issue_text or not repo_files:
+        return []
+    raw_paths: set = set()
+    for rx in (_EXPLICIT_DELETE_FILE_RE, _EXPLICIT_DELETE_FILE_TAIL_RE):
+        for match in rx.finditer(issue_text):
+            token = match.group(1).strip("./").rstrip(".,;:)")
+            if token:
+                raw_paths.add(token)
+    for rx in (_EXPLICIT_DELETE_MODULE_RE, _EXPLICIT_DELETE_MODULE_TAIL_RE):
+        for match in rx.finditer(issue_text):
+            token = match.group(1).strip("./").rstrip(".,;:)")
+            if token and "." not in token:
+                resolved = _resolve_module_to_repo_path(token, repo_files)
+                if resolved:
+                    raw_paths.add(resolved)
+    if not raw_paths:
+        return []
+    lower_map = {p.lower(): p for p in repo_files}
+    out_paths: List[str] = []
+    seen: set = set()
+    for raw in raw_paths:
+        low = raw.lower()
+        if low in lower_map and lower_map[low] not in seen:
+            seen.add(lower_map[low])
+            out_paths.append(lower_map[low])
+            continue
+        for low_p, real_p in lower_map.items():
+            if low_p.endswith("/" + low) and real_p not in seen:
+                seen.add(real_p)
+                out_paths.append(real_p)
+                break
+    return sorted(out_paths)
+
+
+def _patch_misses_delete_targets(patch: str, targets: List[str]) -> List[str]:
+    """Return the targets whose `deleted file mode` header is absent from the patch.
+
+    A target is considered satisfied if and only if the patch contains a
+    `diff --git a/<target> b/<target>` block accompanied by a `deleted file
+    mode` line. Anything weaker — e.g. truncated contents but no delete
+    header — is treated as still-missing.
+    """
+    if not patch or not targets:
+        return list(targets)
+    missing: List[str] = []
+    for target in targets:
+        marker_header = f"diff --git a/{target} b/{target}"
+        if marker_header not in patch:
+            missing.append(target)
+            continue
+        idx = patch.find(marker_header)
+        next_idx = patch.find("diff --git ", idx + len(marker_header))
+        block = patch[idx:next_idx] if next_idx != -1 else patch[idx:]
+        if "deleted file mode" not in block:
+            missing.append(target)
+    return missing
+
+
+def _strip_added_whitespace_noise(diff_output: str) -> str:
+    """Drop trailing whitespace and pure-whitespace `+` lines from the diff.
+
+    The validator scores 50% token-F1 against a minimal cursor reference
+    patch. Trailing spaces on added lines and stray blank `+` lines are
+    extra tokens that the reference patch almost never contains, so they
+    directly depress the similarity component. Context lines and headers
+    are left untouched so the patch still applies cleanly.
+    """
+    if not diff_output:
+        return diff_output
+    blocks = re.split(r"(?=^diff --git )", diff_output, flags=re.MULTILINE)
+    rebuilt: List[str] = []
+    for block in blocks:
+        if not block:
+            continue
+        lines = block.splitlines()
+        cleaned: List[str] = []
+        for line in lines:
+            if line.startswith("+") and not line.startswith("+++"):
+                rstripped = line.rstrip()
+                if rstripped == "+":
+                    continue
+                cleaned.append(rstripped)
+            else:
+                cleaned.append(line)
+        joined = "\n".join(cleaned)
+        if block.endswith("\n") and not joined.endswith("\n"):
+            joined += "\n"
+        rebuilt.append(joined)
+    return "".join(rebuilt)
+
+
 def _sanitize_patch(diff_output: str) -> str:
     if not diff_output.strip():
         return diff_output
@@ -636,7 +767,6 @@ def _sanitize_patch(diff_output: str) -> str:
     cleaned = _strip_skipped_file_diffs(diff_output)
     cleaned = _strip_mode_only_file_diffs(cleaned)
     cleaned = _strip_low_signal_hunks(cleaned)
-    cleaned = _split_comment_import_concat(cleaned)
 
     # Strip content lines containing safety-check trigger substrings while preserving diff headers intact.
     # Conservative guardrail for edge cases where incidental text would otherwise make a valid patch unusable.
@@ -670,6 +800,7 @@ def _sanitize_patch(diff_output: str) -> str:
             rebuilt += "\n"
         cleaned = rebuilt
 
+    cleaned = _strip_added_whitespace_noise(cleaned)
     return cleaned
 
 
@@ -723,64 +854,6 @@ def _strip_mode_only_file_diffs(diff_output: str) -> str:
     if diff_output.endswith("\n") and result and not result.endswith("\n"):
         result += "\n"
     return result
-
-
-_IMPORT_CONCAT_PATTERN = re.compile(r'[)};](?=import\s+[{*\w])')
-_HUNK_HEADER_RE = re.compile(r'^@@ -(\d+(?:,\d+)?) \+(\d+)(?:,(\d+))? @@(.*)$')
-
-
-def _split_comment_import_concat(diff_output: str) -> str:
-    """Repair '+' lines where a // comment ending and a JS/TS import statement
-    got concatenated onto one line (e.g. ')import {x}'). In JS/TS // extends to
-    end of line, so the concatenation silently turns the import into a comment
-    and breaks the file. Split at the boundary and bump the hunk's added-line
-    count. Narrow trigger: '//' must precede a close-bracket that is immediately
-    followed by 'import <brace-or-ident>' inside a '+' line."""
-    if not diff_output.strip() or '//' not in diff_output:
-        return diff_output
-    if not _IMPORT_CONCAT_PATTERN.search(diff_output):
-        return diff_output
-
-    lines = diff_output.splitlines(keepends=True)
-    out_lines: List[str] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        m = _HUNK_HEADER_RE.match(line.rstrip('\n'))
-        if not m:
-            out_lines.append(line)
-            i += 1
-            continue
-        old_part = m.group(1)
-        new_start = int(m.group(2))
-        new_count = int(m.group(3)) if m.group(3) else 1
-        tail = m.group(4)
-        j = i + 1
-        delta = 0
-        body: List[str] = []
-        while j < n and not lines[j].startswith('@@') and not lines[j].startswith('diff --git'):
-            bl = lines[j]
-            if bl.startswith('+') and not bl.startswith('+++') and '//' in bl:
-                ends_nl = bl.endswith('\n')
-                content = bl[1:].rstrip('\n')
-                mm = _IMPORT_CONCAT_PATTERN.search(content)
-                if mm and '//' in content[:mm.start()]:
-                    left = content[:mm.end()].rstrip()
-                    right = content[mm.end():].lstrip()
-                    if left and right:
-                        body.append('+' + left + '\n')
-                        body.append('+' + right + ('\n' if ends_nl else ''))
-                        delta += 1
-                        j += 1
-                        continue
-            body.append(bl)
-            j += 1
-        new_header = '@@ -%s +%d,%d @@%s\n' % (old_part, new_start, new_count + delta, tail)
-        out_lines.append(new_header)
-        out_lines.extend(body)
-        i = j
-    return ''.join(out_lines)
 
 
 def _should_skip_patch_path(relative_path: str) -> bool:
@@ -1061,7 +1134,6 @@ def build_preloaded_context(repo: Path, issue: str) -> Tuple[str, List[str]]:
 
     files = _augment_with_test_partners(files, tracked_set)
     files = _augment_with_integration_partners(files, tracked_set, issue)
-    files = _augment_with_directory_siblings(files, tracked_set)
 
     parts: List[str] = []
     included: List[str] = []
@@ -1154,7 +1226,6 @@ def _rank_context_files(repo: Path, issue: str) -> Tuple[List[str], int]:
 
     terms = _issue_terms(issue)
     symbol_hits = _symbol_grep_hits(repo, tracked_set, issue)
-    id_boost = _issue_identifier_path_boost(issue, list(tracked_set))
     scored: List[Tuple[int, str]] = []
     for relative_path in tracked:
         if not _context_file_allowed(relative_path):
@@ -1177,8 +1248,6 @@ def _rank_context_files(repo: Path, issue: str) -> Tuple[List[str], int]:
         # Boost files whose contents reference identifiers from the issue.
         if relative_path in symbol_hits:
             score += 60 + min(40, 8 * symbol_hits[relative_path])
-        # Boost files whose path/name matches identifier-shaped tokens from the issue.
-        score += 35 * id_boost.get(relative_path, 0)
         if score > 0:
             scored.append((score, relative_path))
 
@@ -1266,45 +1335,6 @@ def _looks_like_integration_surface(relative_path: str) -> bool:
         return True
     tokens = _split_path_tokens(relative_path)
     return any(marker in tokens for marker in _INTEGRATION_PATH_MARKERS)
-
-
-_DIRECTORY_SIBLING_BASENAMES = {
-    "layout", "index", "page", "route", "loading", "error", "metadata",
-    "manifest", "head", "template", "_meta", "_root", "styles", "types",
-    "constants", "schema",
-}
-
-
-def _augment_with_directory_siblings(
-    files: List[str], tracked_set: set, limit: int = 3
-) -> List[str]:
-    """Append same-directory siblings of the top-ranked file that the pipeline hasn't included yet.
-
-    Targets high-leverage basenames (layout, index, schema, etc.) that commonly
-    need co-editing on multi-file tasks. Uses only set membership — no I/O, no subprocess.
-    """
-    try:
-        if not files:
-            return files
-        top = files[0]
-        top_dir = str(Path(top).parent).replace("\\", "/")
-        if top_dir in {"", "."}:
-            return files
-        seen = set(files)
-        siblings: List[str] = []
-        for candidate in tracked_set:
-            if candidate in seen:
-                continue
-            cpath = Path(candidate)
-            if str(cpath.parent).replace("\\", "/") != top_dir:
-                continue
-            if cpath.stem.lower() in _DIRECTORY_SIBLING_BASENAMES:
-                siblings.append(candidate)
-            if len(siblings) >= limit:
-                break
-        return files + siblings[:limit]
-    except Exception:
-        return files
 
 
 def _augment_with_integration_partners(files: List[str], tracked: set, issue: str) -> List[str]:
@@ -1637,91 +1667,6 @@ def _patch_changed_files(patch: str) -> List[str]:
     return seen
 
 
-_NEW_FILE_RE = re.compile(
-    r"^--- /dev/null\n\+\+\+ b/(.+?)$",
-    re.MULTILINE,
-)
-_RELOCATION_TRIGGERS = re.compile(
-    r"\b(move|rename|extract|belongs under|new location|create a new|convert to)\b",
-    re.IGNORECASE,
-)
-
-
-def _patch_newly_created_files(patch: str) -> List[str]:
-    """Return paths of files created from scratch (--- /dev/null) in the patch."""
-    try:
-        return [m.group(1) for m in _NEW_FILE_RE.finditer(patch)]
-    except Exception:
-        return []
-
-
-def _check_inplace_intent(
-    patch: str, issue_text: str, tracked_set: set
-) -> List[str]:
-    """Return advisories when the patch creates a new file while an existing same-basename file was not edited.
-
-    Catches the 'new file at wrong path instead of in-place refactor' failure mode.
-    Suppressed when the issue contains a relocation trigger phrase.
-    """
-    try:
-        if _RELOCATION_TRIGGERS.search(issue_text):
-            return []
-        advisories: List[str] = []
-        changed = set(_patch_changed_files(patch))
-        for new_path in _patch_newly_created_files(patch)[:6]:
-            new_basename = Path(new_path).name
-            for existing in tracked_set:
-                if existing in changed:
-                    continue
-                if Path(existing).name == new_basename:
-                    advisories.append(
-                        f"created new file {new_path!r} while existing {existing!r} "
-                        "with same name was untouched"
-                    )
-                    break
-            if len(advisories) >= 3:
-                break
-        return advisories
-    except Exception:
-        return []
-
-
-_REMOVED_DEF_RES = (
-    re.compile(r"^-\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"^-\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
-    re.compile(r"^-\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"^-\s*export\s+(?:default\s+)?(?:const|function|class)\s+([A-Za-z_][A-Za-z0-9_]*)"),
-    re.compile(r"^-\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"^-\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]"),
-)
-
-
-def _patch_removed_definitions(patch: str, cap: int = 8) -> List[str]:
-    """Return names of definitions removed by the patch (def/class/function/export/func/fn lines).
-
-    Pure diff-text scan — no subprocess, no I/O. Used to build a caller-audit advisory.
-    """
-    try:
-        seen: set = set()
-        results: List[str] = []
-        for line in patch.splitlines():
-            if not line.startswith("-"):
-                continue
-            for pattern in _REMOVED_DEF_RES:
-                m = pattern.match(line)
-                if m:
-                    name = m.group(1)
-                    if name not in seen:
-                        seen.add(name)
-                        results.append(name)
-                    break
-            if len(results) >= cap:
-                break
-        return results
-    except Exception:
-        return []
-
-
 def _patch_covers_required_paths(patch: str, issue_text: str) -> bool:
     """All paths the issue explicitly mentions must appear in the patch."""
     return not _uncovered_required_paths(patch, issue_text)
@@ -1830,9 +1775,6 @@ def _check_json_syntax_one(repo: Path, relative_path: str) -> Optional[str]:
 # to JS-family + Swift, where ' is a real string delimiter.
 _BRACE_BALANCE_SUFFIXES = {
     ".ts", ".tsx", ".jsx", ".swift",
-    ".rs", ".go", ".java", ".kt",
-    ".c", ".cc", ".cpp", ".h", ".hpp",
-    ".cs", ".php",
 }
 
 
@@ -2494,74 +2436,6 @@ def _extract_issue_symbols(issue_text: str, *, max_symbols: int = 12) -> List[st
     return out
 
 
-_IDENTIFIER_STOPWORDS = {
-    "The", "This", "When", "Then", "User", "API", "URL", "HTTP", "JSON",
-    "HTML", "CSS", "SQL", "None", "True", "False", "Error", "Type", "List",
-    "Dict", "Path", "File", "Data", "Test", "Base", "From", "With", "That",
-    "Card", "Modal", "Form", "Button", "Input", "Label", "Image", "Menu",
-    "Header", "Footer", "Layout", "Page", "Section", "Container", "Wrapper",
-    "Element", "Component", "Service", "Manager", "Handler", "Provider",
-    "Context", "Status", "Value", "Field", "Item", "Result", "Response",
-    "Request", "Config", "Settings", "Options", "Properties", "Default",
-    "Module", "Class", "Object", "String", "Number", "Array", "Function",
-    "Method", "Action", "State", "Store", "Schema", "Model", "View",
-    "Index", "Route", "Router", "Render", "Update", "Create", "Delete",
-    "useState", "useEffect", "useCallback", "useMemo", "useRef", "useContext",
-    "useRouter", "setState", "setValue", "getValue", "getDefault",
-    "handleClick", "handleChange", "handleSubmit", "handleClose", "handleError",
-    "fetchData", "createElement", "createContext", "buildPath", "buildUrl",
-}
-
-_HOOK_GENERIC_PREFIXES_LOWER = {
-    "usestate", "useeffect", "usecallback", "usememo", "useref", "usecontext",
-    "userouter", "setstate", "setvalue", "getvalue", "getdefault",
-    "handleclick", "handlechange", "handlesubmit", "handleclose", "handleerror",
-    "fetchdata", "createelement", "createcontext", "buildpath", "buildurl",
-}
-
-_CAMEL_RE = re.compile(r"\b([A-Z][a-zA-Z0-9_]{3,})\b")
-_HOOK_RE = re.compile(r"\b(use|get|set|fetch|handle|build|create)[A-Z][a-zA-Z0-9_]{2,}\b")
-_SNAKE_RE = re.compile(r"\b([a-z][a-zA-Z0-9]+_[a-z][a-zA-Z0-9_]+)\b")
-
-
-def _issue_identifier_path_boost(
-    issue_text: str, tracked_files: List[str], cap: int = 20
-) -> Dict[str, int]:
-    """Return per-file hit counts for identifier-shaped tokens extracted from the issue text.
-
-    Uses only path-segment substring matching — no I/O, no subprocess.
-    Weight 35 per hit matches the existing path-mention scoring bonus.
-    """
-    try:
-        identifiers: set = set()
-        for m in _CAMEL_RE.finditer(issue_text):
-            tok = m.group(1)
-            if tok not in _IDENTIFIER_STOPWORDS and len(identifiers) < cap:
-                identifiers.add(tok.lower())
-        for m in _HOOK_RE.finditer(issue_text):
-            hook_lower = m.group(0).lower()
-            if hook_lower in _HOOK_GENERIC_PREFIXES_LOWER:
-                continue
-            if len(identifiers) < cap:
-                identifiers.add(hook_lower)
-        for m in _SNAKE_RE.finditer(issue_text):
-            if len(identifiers) < cap:
-                identifiers.add(m.group(1).lower())
-        if not identifiers:
-            return {}
-        boost: Dict[str, int] = {}
-        for rel in tracked_files:
-            path_obj = Path(rel)
-            basename_lower = path_obj.name.lower()
-            parent_lower = str(path_obj.parent).lower()
-            hits = sum(1 for ident in identifiers if ident in basename_lower or ident in parent_lower)
-            if hits:
-                boost[rel] = hits
-        return boost
-    except Exception:
-        return {}
-
-
 def _symbol_grep_hits(
     repo: Path,
     tracked_set: set,
@@ -2797,8 +2671,6 @@ Repository summary:
 {context_section}
 Before planning, read the ENTIRE issue above and identify every requirement (there may be more than one). Your patch must satisfy ALL of them — the LLM judge penalizes incomplete solutions.
 
-Scope discipline: only modify files the task explicitly names plus the minimum cross-file edits needed to keep them compiling. Do not rewrite working code in adjacent files even if a refactor would improve it; the judge penalises unrelated rewrites as heavily as missed requirements.
-
 Strategy: the fix is typically in ONE specific function or block. Identify it precisely, then make the minimal edit that fixes the ROOT CAUSE.
 
 If the preloaded snippets show the target code, edit them directly — do not re-read or run broad searches first. If the target is unclear, run ONE or TWO focused grep/sed -n commands to locate it, then edit immediately.
@@ -2897,7 +2769,6 @@ def build_coverage_nudge_prompt(
     missing_paths: List[str],
     issue_text: str,
     relocation_gap: bool = False,
-    removed_names: Optional[List[str]] = None,
 ) -> str:
     """Tell the model which issue-mentioned paths are still untouched.
 
@@ -2921,17 +2792,8 @@ def build_coverage_nudge_prompt(
             "importer/caller to reference the NEW path. Do not leave the old "
             "file unchanged unless the task explicitly says to keep both.\n\n"
         )
-    removed_hint = ""
-    if removed_names:
-        names_str = ", ".join(removed_names[:8])
-        removed_hint = (
-            f"AUDIT: this patch removes/renames the following names — "
-            f"verify every caller has been updated: {names_str}. "
-            "Run `git grep` for each before <final> if uncertain.\n\n"
-        )
     return (
         f"{relocation_hint}"
-        f"{removed_hint}"
         "Coverage gap — the task explicitly mentions these path(s) but your "
         "current patch does NOT touch them:\n"
         f"  {bullets}\n\n"
@@ -2939,111 +2801,49 @@ def build_coverage_nudge_prompt(
         "commands needed to satisfy the task for them. Do not start "
         "unrelated work and do not stop early until you have either edited "
         "each path or confirmed via inspection that no edit is required.\n\n"
+        "STYLE — the validator scores token similarity to a minimal reference "
+        "patch. When editing each missing path: match existing indentation, "
+        "quotes, naming, and spacing character-for-character; do NOT add "
+        "comments, docstrings, type annotations, blank lines, or trailing "
+        "whitespace; do NOT reorder imports or rename unrelated symbols.\n\n"
         "Task (for reference):\n"
         f"{issue_text[:1500]}\n\n"
         "After your edits, end with <final>summary</final>."
     )
 
 
-def _self_check_type_cue(issue_text: str) -> str:
-    """Return a 1-line type-specific cue prepended to the self-check prompt.
-
-    Heuristic keyword scan over the issue text. Empty when no strong type signal lands
-    (the prompt then degrades to the generic boilerplate). Cheap and stateless.
-    """
-    text = issue_text.lower()
-    if any(tok in text for tok in (
-        "traceback", "exception", "raises", "raise ", "raised", " error ",
-        "typeerror", "valueerror", "keyerror", "attributeerror", "indexerror",
-        "runtimeerror", "stack trace", "throws", "thrown",
-    )):
-        return (
-            "TYPE-AWARE CUE: this looks like an exception/error bug. Verify the patch "
-            "fixes the ROOT CAUSE at the failing call site (not a try/except suppress) "
-            "and that the exception type/message matches what the issue expects.\n\n"
-        )
-    if any(tok in text for tok in ("remove", "delete", "drop ", " unused", "deprecat")):
-        return (
-            "TYPE-AWARE CUE: this issue asks to remove/delete code. Verify every "
-            "caller, import, and reference of the removed name is also updated; "
-            "leftover dangling references will fail the completeness check.\n\n"
-        )
-    if any(tok in text for tok in ("edge case", "boundary", "off-by-one", "off by one", "overflow", "underflow", "empty list", "empty string", "null", "none case", "zero ", "negative")):
-        return (
-            "TYPE-AWARE CUE: this issue calls out an edge / boundary condition. "
-            "Verify the patch explicitly handles the boundary case named in the issue "
-            "(empty / zero / negative / off-by-one / null) — do not just rely on the "
-            "happy path.\n\n"
-        )
-    if any(tok in text for tok in ("test", "assert", "fixture", "pytest", "expected")):
-        return (
-            "TYPE-AWARE CUE: this issue references tests/assertions. Verify the "
-            "companion test was updated (or added) and that asserted values match "
-            "the new behaviour exactly.\n\n"
-        )
-    if any(tok in text for tok in ("move ", "rename", "extract", "split into", "refactor")):
-        return (
-            "TYPE-AWARE CUE: this issue is a refactor/move. Verify every import "
-            "and caller now points at the NEW location and the OLD location no "
-            "longer holds the moved code.\n\n"
-        )
-    return ""
-
-
-def build_self_check_prompt(
-    patch: str,
-    issue_text: str,
-    inplace_advisories: Optional[List[str]] = None,
-) -> str:
-    """Show the model its own draft and demand an adversarial self-review.
-
-    Reframed from "validate this patch" to "find the weakest link" — models
-    systematically rubber-stamp their own work when asked to confirm
-    correctness but surface real flaws when explicitly asked to attack it.
-    """
+def build_self_check_prompt(patch: str, issue_text: str) -> str:
+    """Show the model its own draft and ask for a focused self-review."""
     truncated = (
         patch
         if len(patch) <= 4000
         else patch[:2000] + "\n...[truncated]...\n" + patch[-1500:]
     )
-    advisory_block = ""
-    if inplace_advisories:
-        bullets = "\n  ".join(f"- {a}" for a in inplace_advisories[:3])
-        advisory_block = (
-            "\nIN-PLACE EDIT WARNINGS (check before finalizing):\n"
-            f"  {bullets}\n"
-            "If the task is a refactor (not a new-file relocation), fix each by editing "
-            "the EXISTING file rather than creating a new one at a different path.\n"
-        )
-    type_cue = _self_check_type_cue(issue_text)
     return (
-        f"{type_cue}"
-        "ADVERSARIAL REVIEW. The LLM judge compares your patch to a reference "
-        "solution and marks it WRONG if any requirement is missed or the root "
-        "cause isn't fixed. Assume the patch is wrong until proven otherwise. "
-        "Your job is to find the weakest link BEFORE submitting.\n\n"
-        "Task:\n"
-        f"{issue_text[:2000]}\n\n"
+        "Self-check pass. The LLM judge scores correctness, completeness, and alignment "
+        "with the reference — review your patch against all three:\n\n"
+        "CORRECTNESS (LLM judge weight — high impact):\n"
+        "  - Does the patch fix the ROOT CAUSE, not just suppress the symptom?\n"
+        "  - Are edge cases mentioned in the issue handled?\n"
+        "  - If you have not yet run a functional test, run `pytest tests/test_<module>.py -x -q` "
+        "or equivalent now. A passing test is required evidence of correctness.\n\n"
+        "COMPLETENESS (LLM judge weight — high impact):\n"
+        "  - List every requirement from the task. Is EACH ONE addressed by the patch?\n"
+        "  - Companion tests broken by the source change are updated\n"
+        "  - No syntax errors or broken imports introduced\n\n"
+        "SCOPE (similarity score weight — medium impact):\n"
+        "  - No whitespace-only, comment-only, or blank-line-only hunks\n"
+        "  - No type annotation changes not required by the task\n"
+        "  - No refactoring, renaming, or reordering not required by the task\n"
+        "  - No new helper functions or defensive checks not required by the task\n\n"
         "Your patch:\n```diff\n"
         f"{truncated}\n```\n\n"
-        "Answer in order — be specific, name lines/symbols, do not give generic answers:\n"
-        "1. ROOT CAUSE: does the diff fix the underlying cause, or only suppress a "
-        "symptom (try/except, default fallback, early return, value coerce)?\n"
-        "2. COMPLETENESS: enumerate every concrete requirement in the task. Which "
-        "are NOT obviously addressed by the diff?\n"
-        "3. RUNTIME CHECK: would the most relevant test in this repo pass against "
-        "this patch? If you have NOT run one, run `pytest tests/test_<module>.py "
-        "-x -q` (or the language equivalent for the file you edited) NOW. A "
-        "passing test is the strongest correctness evidence.\n"
-        "4. SCOPE: any whitespace-only, comment-only, type-annotation-only, "
-        "renames, or unrelated refactors the grader will penalize as scope creep?\n"
-        f"{advisory_block}\n"
-        "If you find ANY weakness in 1-4, emit corrective <command> blocks IN THE "
-        "SAME RESPONSE (run missing tests, fix root cause, revert scope-creep), "
-        "then end with <final>summary</final>.\n"
-        "Only respond `<final>OK</final>` when you have run a relevant test, it "
-        "passed, AND you cannot identify a weakness above.\n"
-        "Do NOT add new features, destructive operations, or unrelated scope."
+        "Task:\n"
+        f"{issue_text[:2000]}\n\n"
+        "If the patch passes ALL criteria, respond exactly:\n<final>OK</final>\n\n"
+        "Otherwise emit corrective <command> blocks in the SAME response "
+        "(run missing tests, fix root causes, revert scope-creep hunks), "
+        "then end with <final>summary</final>. Do NOT add new features, destructive operations, or unrelated scope."
     )
 
 
@@ -3149,80 +2949,6 @@ def build_attempt2_bootstrap(result1: Dict[str, Any], n_lines: int) -> str:
         "Before writing any code: re-read the issue, check which files "
         "you haven't looked at yet, and choose a different fix strategy "
         "if the previous one produced little output.\n\n"
-    )
-
-
-def _recently_observed_paths(logs: List[str], window: int = 80) -> List[str]:
-    """Extract file paths recently read by the model from the last `window` log entries.
-
-    Scans for paths surfaced via read_file/cat observations so the mid-loop
-    hail-mary prompt can suggest concrete edit targets. Pure Python; no subprocess.
-    """
-    try:
-        path_re = re.compile(r"(?:^|\s|/|')([A-Za-z0-9_.\-/]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cs|cpp|cc|c|h|hpp|php|rb|swift|svelte|md|json|toml|yaml|yml|sh))\b")
-        seen: set = set()
-        results: List[str] = []
-        for entry in logs[-window:]:
-            for m in path_re.finditer(entry):
-                p = m.group(1).lstrip("/")
-                if p and p not in seen and len(p) >= 4:
-                    seen.add(p)
-                    results.append(p)
-                    if len(results) >= 8:
-                        return results
-        return results
-    except Exception:
-        return []
-
-
-def build_soft_nudge_prompt(step: int, elapsed: float) -> str:
-    """Mild budget reminder fired once when the model has cycled several steps without committing.
-
-    Unlike build_mid_loop_hail_mary_prompt, this does NOT order the model to stop reading or
-    pick a file — it nudges toward commitment without derailing a legitimate plan. Empty when
-    the model already has a clear target and will edit naturally.
-    """
-    return (
-        f"BUDGET CHECK: {step} steps in {elapsed:.0f}s with no edits committed yet.\n\n"
-        "If your investigation has identified a target file and the fix is clear, "
-        "emit edit commands in your next response. "
-        "If you genuinely need one more focused read to confirm the target, take it — "
-        "but avoid broad searches now. Continue working naturally; this is a reminder, "
-        "not a hard stop.\n"
-    )
-
-
-def build_mid_loop_hail_mary_prompt(
-    issue_text: str,
-    elapsed: float,
-    budget: float,
-    last_observed_paths: List[str],
-) -> str:
-    """Emergency prompt fired mid-loop when no edit has been made and >55% of wall-clock is gone.
-
-    Tells the model explicitly: stop reading, pick the most likely target file,
-    and emit edit_file commands now.
-    """
-    pct = int(100 * elapsed / budget) if budget > 0 else 55
-    path_hint = ""
-    if last_observed_paths:
-        path_hint = (
-            "\n\nFiles you have already read (most likely candidates for the fix):\n"
-            + "".join(f"  - {p}\n" for p in last_observed_paths[:5])
-        )
-    short_issue = issue_text[:800] if len(issue_text) > 800 else issue_text
-    return (
-        f"MID-LOOP BUDGET ALERT: {pct}% of wall-clock is gone and no code has been edited yet.\n\n"
-        "STOP READING FILES. You must emit edit commands NOW.\n\n"
-        "Pick the single most likely file to fix based on the issue and what you have already read. "
-        "Use `sed -i`, a python heredoc, or `python - <<'PY' ... PY` to make the smallest "
-        "targeted change that addresses the ROOT CAUSE. Do not run broad searches. "
-        "If you are still uncertain, make a best-effort minimal edit to the most plausible location "
-        "and iterate.\n"
-        f"{path_hint}\n"
-        "Task (reminder):\n"
-        f"{short_issue}\n\n"
-        "Emit your edit command(s) now, then run one verification command, then <final>."
     )
 
 
@@ -3486,8 +3212,6 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
     coverage_nudges_used = 0
     criteria_nudges_used = 0
     hail_mary_turns_used = 0
-    mid_loop_hail_mary_used = 0
-    soft_nudge_used = 0
     total_refinement_turns_used = 0  # ninjaking66 PR#268: total cap across all gates (hail-mary excluded)
     consecutive_model_errors = 0
     must_edit_after_gap = False
@@ -3609,6 +3333,31 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
         # Fires before criteria/coverage: a missing removal is a structural omission,
         # not a coverage gap — surface it while refinement budget remains.
         if deletion_nudges_used < MAX_DELETION_NUDGES:
+            _explicit_targets = _extract_explicit_delete_targets(
+                issue, [str(p.relative_to(repo)) for p in repo.rglob('*') if p.is_file()][:6000]
+            ) if repo else []
+            _missing_targets = _patch_misses_delete_targets(patch, _explicit_targets) if _explicit_targets else []
+            if _missing_targets:
+                deletion_nudges_used += 1
+                _target_list = "\n  ".join(f"- {p}" for p in _missing_targets[:6])
+                _target_prompt = (
+                    "Deletion gap — the task explicitly names these path(s) to be "
+                    "removed, but your current patch contains NO `deleted file mode` "
+                    "header for them:\n  " + _target_list + "\n\n"
+                    "Issue an explicit `rm <path>` command for each missing path "
+                    "(or `git rm <path>` if the file is tracked). Do not just empty "
+                    "the file's contents — the validator's reference patch shows the "
+                    "file removed entirely.\n\nTask (for reference):\n"
+                    + issue[:1200]
+                    + "\n\nAfter the deletions, end with <final>summary</final>."
+                )
+                queue_refinement_turn(
+                    assistant_text,
+                    _target_prompt,
+                    "DELETION_TARGETS_QUEUED",
+                )
+                total_refinement_turns_used += 1
+                return True
             if _issue_requires_deletion(issue) and not _patch_has_deletions(patch):
                 deletion_nudges_used += 1
                 total_refinement_turns_used += 1
@@ -3663,8 +3412,7 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
                 queue_refinement_turn(
                     assistant_text,
                     build_coverage_nudge_prompt(
-                        missing, issue, relocation_gap=relocation_gap,
-                        removed_names=_patch_removed_definitions(patch),
+                        missing, issue, relocation_gap=relocation_gap
                     ),
                     marker,
                 )
@@ -3685,10 +3433,9 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
         if self_check_turns_used < MAX_SELF_CHECK_TURNS:
             self_check_turns_used += 1
             total_refinement_turns_used += 1
-            _inplace_adv = _check_inplace_intent(patch, issue, _tracked_set_for_checks)
             queue_refinement_turn(
                 assistant_text,
-                build_self_check_prompt(patch, issue, inplace_advisories=_inplace_adv),
+                build_self_check_prompt(patch, issue),
                 "SELF_CHECK_QUEUED",
             )
             return True
@@ -3701,7 +3448,6 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
         ensure_git_repo(repo)
         repo_summary = get_repo_summary(repo)
         preloaded_context, preloaded_files = build_preloaded_context(repo, issue)
-        _tracked_set_for_checks: set = set(_tracked_files(repo))
 
         _initial_user_content = (
             (prior_attempt_summary if prior_attempt_summary else "")
@@ -3743,38 +3489,6 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
                     "exiting loop early to return whatever patch we have."
                 )
                 break
-
-            _elapsed_now = time.monotonic() - solve_started_at
-            if (
-                soft_nudge_used < MAX_SOFT_NUDGE_TURNS
-                and step >= _SOFT_NUDGE_STEP_THRESHOLD
-                and _elapsed_now >= min(_SOFT_NUDGE_ELAPSED_SECONDS, 0.3 * wall_clock_budget)
-                and not get_patch(repo).strip()
-                and _elapsed_now < _MID_LOOP_HAIL_MARY_BUDGET_FRACTION * wall_clock_budget
-            ):
-                soft_nudge_used += 1
-                messages.append({
-                    "role": "user",
-                    "content": build_soft_nudge_prompt(step, _elapsed_now),
-                })
-                logs.append(f"SOFT_NUDGE_FIRED: step={step} elapsed={_elapsed_now:.1f}s")
-                continue
-
-            if (
-                mid_loop_hail_mary_used < MAX_MID_LOOP_HAIL_MARY_TURNS
-                and _elapsed_now >= _MID_LOOP_HAIL_MARY_BUDGET_FRACTION * wall_clock_budget
-                and not get_patch(repo).strip()
-            ):
-                mid_loop_hail_mary_used += 1
-                messages.append({
-                    "role": "user",
-                    "content": build_mid_loop_hail_mary_prompt(
-                        issue, _elapsed_now, wall_clock_budget,
-                        _recently_observed_paths(logs),
-                    ),
-                })
-                logs.append("MID_LOOP_HAIL_MARY_FIRED")
-                continue
 
             response_text: Optional[str] = None
             for retry_attempt in range(MAX_STEP_RETRIES + 1):
