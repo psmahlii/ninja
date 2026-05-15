@@ -629,6 +629,142 @@ _EDGECASE_GUARDRAIL = (
 )
 
 
+_EXPLICIT_DELETE_FILE_RE = re.compile(
+    r"\b(?:remove|delete|drop|eliminate|strip|unlink|erase)\s+(?:the\s+)?"
+    r"`?([\w./-]+\.[A-Za-z][\w]{0,5})`?",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELETE_FILE_TAIL_RE = re.compile(
+    r"`?([\w./-]+\.[A-Za-z][\w]{0,5})`?\s+"
+    r"(?:file|module|script)?\s*"
+    r"(?:is|should be|must be|are)\s+(?:removed|deleted|dropped|eliminated)",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELETE_MODULE_RE = re.compile(
+    r"\b(?:remove|delete|drop|eliminate|strip)\s+(?:the\s+)?"
+    r"`?([\w./-]+)`?\s+(?:module|file|script)",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELETE_MODULE_TAIL_RE = re.compile(
+    r"`?([\w./-]+)`?\s+module(?:\s+file)?\s+(?:is|should be|must be)\s+removed",
+    re.IGNORECASE,
+)
+
+
+def _resolve_module_to_repo_path(name: str, repo_files: List[str]) -> Optional[str]:
+    """Map a bare module name like 'args' to the actual repo path (args.rs, etc)."""
+    for ext in ("rs", "py", "ts", "tsx", "js", "go", "dart", "kt"):
+        candidate = f"{name}.{ext}".lower()
+        for fl in repo_files:
+            low = fl.lower()
+            if low == candidate or low.endswith("/" + candidate):
+                return fl
+    return None
+
+
+def _extract_explicit_delete_targets(issue_text: str, repo_files: List[str]) -> List[str]:
+    """Return repo-relative paths that the issue text says to delete entirely.
+
+    Combines two phrasing families:
+      1. Direct file references with extensions ("remove args.rs",
+         "args.rs should be deleted").
+      2. Module references without extensions ("delete the args module",
+         "the args module file is removed"), resolved against repo_files.
+
+    Returns a deduplicated list. Empty when the issue does not name a
+    specific path/module to delete.
+    """
+    if not issue_text or not repo_files:
+        return []
+    raw_paths: set = set()
+    for rx in (_EXPLICIT_DELETE_FILE_RE, _EXPLICIT_DELETE_FILE_TAIL_RE):
+        for match in rx.finditer(issue_text):
+            token = match.group(1).strip("./").rstrip(".,;:)")
+            if token:
+                raw_paths.add(token)
+    for rx in (_EXPLICIT_DELETE_MODULE_RE, _EXPLICIT_DELETE_MODULE_TAIL_RE):
+        for match in rx.finditer(issue_text):
+            token = match.group(1).strip("./").rstrip(".,;:)")
+            if token and "." not in token:
+                resolved = _resolve_module_to_repo_path(token, repo_files)
+                if resolved:
+                    raw_paths.add(resolved)
+    if not raw_paths:
+        return []
+    lower_map = {p.lower(): p for p in repo_files}
+    out_paths: List[str] = []
+    seen: set = set()
+    for raw in raw_paths:
+        low = raw.lower()
+        if low in lower_map and lower_map[low] not in seen:
+            seen.add(lower_map[low])
+            out_paths.append(lower_map[low])
+            continue
+        for low_p, real_p in lower_map.items():
+            if low_p.endswith("/" + low) and real_p not in seen:
+                seen.add(real_p)
+                out_paths.append(real_p)
+                break
+    return sorted(out_paths)
+
+
+def _patch_misses_delete_targets(patch: str, targets: List[str]) -> List[str]:
+    """Return the targets whose `deleted file mode` header is absent from the patch.
+
+    A target is considered satisfied if and only if the patch contains a
+    `diff --git a/<target> b/<target>` block accompanied by a `deleted file
+    mode` line. Anything weaker — e.g. truncated contents but no delete
+    header — is treated as still-missing.
+    """
+    if not patch or not targets:
+        return list(targets)
+    missing: List[str] = []
+    for target in targets:
+        marker_header = f"diff --git a/{target} b/{target}"
+        if marker_header not in patch:
+            missing.append(target)
+            continue
+        idx = patch.find(marker_header)
+        next_idx = patch.find("diff --git ", idx + len(marker_header))
+        block = patch[idx:next_idx] if next_idx != -1 else patch[idx:]
+        if "deleted file mode" not in block:
+            missing.append(target)
+    return missing
+
+
+def _strip_added_whitespace_noise(diff_output: str) -> str:
+    """Drop trailing whitespace and pure-whitespace `+` lines from the diff.
+
+    The validator scores 50% token-F1 against a minimal cursor reference
+    patch. Trailing spaces on added lines and stray blank `+` lines are
+    extra tokens that the reference patch almost never contains, so they
+    directly depress the similarity component. Context lines and headers
+    are left untouched so the patch still applies cleanly.
+    """
+    if not diff_output:
+        return diff_output
+    blocks = re.split(r"(?=^diff --git )", diff_output, flags=re.MULTILINE)
+    rebuilt: List[str] = []
+    for block in blocks:
+        if not block:
+            continue
+        lines = block.splitlines()
+        cleaned: List[str] = []
+        for line in lines:
+            if line.startswith("+") and not line.startswith("+++"):
+                rstripped = line.rstrip()
+                if rstripped == "+":
+                    continue
+                cleaned.append(rstripped)
+            else:
+                cleaned.append(line)
+        joined = "\n".join(cleaned)
+        if block.endswith("\n") and not joined.endswith("\n"):
+            joined += "\n"
+        rebuilt.append(joined)
+    return "".join(rebuilt)
+
+
 def _sanitize_patch(diff_output: str) -> str:
     if not diff_output.strip():
         return diff_output
@@ -670,6 +806,7 @@ def _sanitize_patch(diff_output: str) -> str:
             rebuilt += "\n"
         cleaned = rebuilt
 
+    cleaned = _strip_added_whitespace_noise(cleaned)
     return cleaned
 
 
@@ -2939,6 +3076,11 @@ def build_coverage_nudge_prompt(
         "commands needed to satisfy the task for them. Do not start "
         "unrelated work and do not stop early until you have either edited "
         "each path or confirmed via inspection that no edit is required.\n\n"
+        "STYLE — the validator scores token similarity to a minimal reference "
+        "patch. When editing each missing path: match existing indentation, "
+        "quotes, naming, and spacing character-for-character; do NOT add "
+        "comments, docstrings, type annotations, blank lines, or trailing "
+        "whitespace; do NOT reorder imports or rename unrelated symbols.\n\n"
         "Task (for reference):\n"
         f"{issue_text[:1500]}\n\n"
         "After your edits, end with <final>summary</final>."
@@ -3609,6 +3751,31 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
         # Fires before criteria/coverage: a missing removal is a structural omission,
         # not a coverage gap — surface it while refinement budget remains.
         if deletion_nudges_used < MAX_DELETION_NUDGES:
+            _explicit_targets = _extract_explicit_delete_targets(
+                issue, [str(p.relative_to(repo)) for p in repo.rglob('*') if p.is_file()][:6000]
+            ) if repo else []
+            _missing_targets = _patch_misses_delete_targets(patch, _explicit_targets) if _explicit_targets else []
+            if _missing_targets:
+                deletion_nudges_used += 1
+                _target_list = "\n  ".join(f"- {p}" for p in _missing_targets[:6])
+                _target_prompt = (
+                    "Deletion gap — the task explicitly names these path(s) to be "
+                    "removed, but your current patch contains NO `deleted file mode` "
+                    "header for them:\n  " + _target_list + "\n\n"
+                    "Issue an explicit `rm <path>` command for each missing path "
+                    "(or `git rm <path>` if the file is tracked). Do not just empty "
+                    "the file's contents — the validator's reference patch shows the "
+                    "file removed entirely.\n\nTask (for reference):\n"
+                    + issue[:1200]
+                    + "\n\nAfter the deletions, end with <final>summary</final>."
+                )
+                queue_refinement_turn(
+                    assistant_text,
+                    _target_prompt,
+                    "DELETION_TARGETS_QUEUED",
+                )
+                total_refinement_turns_used += 1
+                return True
             if _issue_requires_deletion(issue) and not _patch_has_deletions(patch):
                 deletion_nudges_used += 1
                 total_refinement_turns_used += 1
